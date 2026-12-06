@@ -1,0 +1,46 @@
+[package]
+name = "tensformats"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Model files (GGUF, safetensors, Hugging Face directories, SentencePiece models) read into one description, checked against their formats' rules as they are read."
+license = "MIT OR Apache-2.0"
+authors = ["Nick Reynolds (goldnode)"]
+repository = "https://github.com/tenslib/tensformats"
+keywords = ["gguf", "safetensors", "sentencepiece", "llm", "tensor"]
+categories = ["parser-implementations", "science"]
+readme = "README.md"
+
+[features]
+default = []
+# For a program that computes on an NVIDIA GPU: tensmath-cuda's error converts into this library's (`Error`), as
+# tensmath's does.
+cuda = ["dep:tensmath-cuda", "tensmem/cuda"]
+
+[dependencies]
+# Our own memory layer: the files are mapped (tensmem::mmap) and the tensors' bytes are its buffers. Named by its gitea
+# URL and tag; in the side-by-side workspace .cargo/config.toml (a local setting, in no repository) patches it to the
+# sibling checkout.
+tensmem = { version = "0.11.0" }
+# The arithmetic library, for its list of number formats (`DTypeId`: what a GGUF type code and a safetensors dtype
+# name mean) and its error, which becomes this library's `Error::Unsupported`, so that the libraries built on both
+# pass one error type. Named and patched as tensmem is.
+tensmath = { version = "0.1.1" }
+# The GPU arithmetic's error type, for its conversion into this library's error: only with the feature `cuda`.
+tensmath-cuda = { version = "0.2.1", optional = true }
+# JSON: safetensors headers, Hugging Face config.json and its siblings.
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: every number is parsed to the nearest f64, as Python's json module does. preserve_order: a JSON
+# object keeps its keys in the order they were written, as Python's and llama.cpp's do. The libraries that read the
+# values depend on both.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+# The error type's Display and source plumbing.
+thiserror = "2"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
