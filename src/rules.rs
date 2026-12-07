@@ -12,7 +12,7 @@
 //!                                              +-- broken otherwise: a Warning, and the reader's fallback
 //! ```
 //!
-//! The rules are the formats' own (GGUF's as ggml's reader enforces them, safetensors' as its reference
+//! The rules are the formats' own (GGUF's as its reference reader enforces them, safetensors' as its reference
 //! implementation does) and a few of this library's, which their text marks. [`ALL`] lists them.
 
 /// What a strict read does with a file that breaks a rule. A lenient read ([`ReadPolicy::Lenient`]) warns for
@@ -89,7 +89,7 @@ rules! {
     GGUF_DIMENSIONS = "gguf-dimensions", Reject,
         "a tensor has at most 4 dimensions (ggml's limit), and its element count and byte size fit in a signed \
          64-bit number";
-    /// GGUF: what a lenient read still refuses. This library's own limits, beyond ggml's.
+    /// GGUF: what a lenient read still refuses. This library's own limits, beyond the format's.
     GGUF_LENIENT_LIMITS = "gguf-lenient-limits", Reject,
         "even a lenient read takes tensor names of at most 1024 bytes, at most 8 dimensions, and arrays inside \
          arrays at most 8 deep (this library's own limits)";

@@ -1,8 +1,8 @@
 # tensformats
 
-Model files read into one description, whichever format they are in: GGUF files (llama.cpp's format, split models
-included), safetensors files, Hugging Face model directories (their config files and possibly sharded weights) and
-SentencePiece `tokenizer.model` files.
+Model files read into one description, whichever format they are in: GGUF files (split models included),
+safetensors files, Hugging Face model directories (their config files and possibly sharded weights) and SentencePiece
+`tokenizer.model` files.
 
 One of the [tenslib](https://github.com/tenslib) libraries for running language models in Rust.
 
@@ -54,7 +54,7 @@ tokenizer's, a grammar's), so that one error type passes from a file's reader up
 ## Compatibility
 
 Under the strict policy a GGUF file that ggml's own reader refuses is refused here, and a safetensors file its
-reference implementation refuses. The strict policy is also firmer than ggml in a few places where the format's
+reference implementation refuses. The strict policy is also firmer than that reader in a few places where the format's
 description is (a BOOL byte must be 0 or 1, a tensor must have a dimension, text must be UTF-8), and it reads the
 metadata of a big-endian file with no tensors. NOTICE.md credits what this follows.
 

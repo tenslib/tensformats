@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- The documentation describes the library in its own terms: what it reads and refuses, with no other reader as the
+  measure.
+
 ## 0.3.0
 
 The first public release.

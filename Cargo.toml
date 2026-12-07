@@ -1,6 +1,6 @@
 [package]
 name = "tensformats"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Model files (GGUF, safetensors, Hugging Face directories, SentencePiece models) read into one description, checked against their formats' rules as they are read."

@@ -61,7 +61,7 @@ pub enum Error {
     },
 
     /// A grammar (GBNF) or a JSON schema for constrained output cannot be used: it is not well formed, it is one
-    /// llama.cpp's grammar code refuses, or a token was given that the grammar does not allow.
+    /// the grammar engine refuses, or a token was given that the grammar does not allow.
     #[error("grammar: {detail}")]
     Grammar {
         /// What is wrong, with what was expected where that helps.

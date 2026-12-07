@@ -16,9 +16,9 @@
 //! - **Names** are kept exactly as the file stores them. Renaming (HF names to GGUF names) is a
 //!   separate step, never done while reading.
 //! - **Shapes** are row-major, outermost dimension first, as in numpy and PyTorch. GGUF stores dimensions
-//!   innermost first (ggml `ne`), so its reader reverses them. `[]` is a scalar, and 0 is a valid size.
+//!   innermost first (its `ne` array), so its reader reverses them. `[]` is a scalar, and 0 is a valid size.
 //! - **Data** is little-endian and C-contiguous, with no padding. For sub-byte types it is one bit
-//!   stream; for block types (ggml quantisations) it is whole blocks running along the innermost axis.
+//!   stream; for block types (GGUF's block formats) it is whole blocks running along the innermost axis.
 //! - **dtype** is one of tensmath's number formats ([`DTypeId`]), whatever the file calls it.
 //!
 //! ## Where the bytes are

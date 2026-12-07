@@ -1,6 +1,6 @@
 //! # GGUF reader
 //!
-//! Reads a GGUF file (llama.cpp's model format) into a [`CanonicalFile`]. The tensors stay in the
+//! Reads a GGUF file into a [`CanonicalFile`]. The tensors stay in the
 //! mapped file; only the header is parsed.
 //!
 //! ## File layout
@@ -12,7 +12,7 @@
 //!              u64 kv_count
 //!              kv_count * { string key, u32 value_type, value }           the metadata
 //!              tensor_count * { string name, u32 n_dims, u64 ne[n_dims],
-//!                               u32 ggml_type, u64 offset }                the tensor infos
+//!                               u32 type, u64 offset }                     the tensor infos
 //!              zero padding up to a multiple of ALIGNMENT (default 32)
 //!   data_start tensor data; each tensor at data_start + offset
 //! ```
@@ -22,22 +22,22 @@
 //!
 //! ## Dimension order
 //!
-//! GGUF stores dimensions as ggml's `ne` array, **innermost first**: a PyTorch weight of shape
+//! GGUF stores dimensions as its `ne` array, **innermost first**: a PyTorch weight of shape
 //! `[4096, 11008]` is stored as `ne = [11008, 4096]`. The canonical model is outermost first, so this
 //! reader reverses `ne`. Quantisation blocks run along `ne[0]`, the innermost axis.
 //!
 //! ## How the rules are applied
 //!
-//! The format's rules are [`crate::rules`]' `GGUF_*`: what ggml's own reader enforces, and what the format's
+//! The format's rules are [`crate::rules`]' `GGUF_*`: what its reference reader enforces, and what the format's
 //! description asks beyond that. Each is checked where the reader meets it, through the crate's checker, so the read
 //! policy (strict or lenient) applies to all of them alike ([`crate::policy`]).
 //!
 //! ## Not done here
 //!
 //! - **Big-endian files** are detected, and their metadata is read, but files that also contain tensors are
-//!   refused. How quantised blocks are byte-swapped in them is not settled, and llama.cpp refuses such files too.
-//! - **Split files** (`-00001-of-00003.gguf`) are each read as a file; [`join_parts`] puts a split model's
-//!   parts together, as llama.cpp's loader does.
+//!   refused. How quantised blocks are byte-swapped in them is not settled.
+//! - **Split files** (`-00001-of-00003.gguf`) are each read as a file; [`join_parts`] puts a split model's parts
+//!   together.
 //! - **Dequantisation** is not here: the tensors are read as their stored bytes (tensmath decodes them).
 
 use std::collections::HashSet;
@@ -60,11 +60,10 @@ const FORMAT: &str = "gguf";
 /// The magic bytes at offset 0.
 pub const MAGIC: &[u8; 4] = b"GGUF";
 
-/// The data alignment when `general.alignment` is absent (GGUF_DEFAULT_ALIGNMENT in ggml).
+/// The data alignment when `general.alignment` is absent (the format's default).
 pub const DEFAULT_ALIGNMENT: u64 = 32;
 
-/// ggml's limits, which strict reads enforce: names shorter than 64 bytes and at most four dimensions (its
-/// `GGML_MAX_NAME` and `GGML_MAX_DIMS`).
+/// The format's limits, which strict reads enforce: names shorter than 64 bytes and at most four dimensions.
 const GGML_MAX_NAME: usize = 64;
 const GGML_MAX_DIMS: u32 = 4;
 
@@ -72,14 +71,14 @@ const GGML_MAX_DIMS: u32 = 4;
 /// files have, and still a bound on what a damaged header can make the reader allocate.
 const LENIENT_MAX_NAME: usize = 1024;
 const LENIENT_MAX_DIMS: u32 = 8;
-/// How deep a lenient read takes arrays inside arrays (ggml takes none).
+/// How deep a lenient read takes arrays inside arrays (a strict read takes none).
 const LENIENT_MAX_NESTING: u32 = 8;
 
-/// One more than the largest type code ggml has (its `GGML_TYPE_COUNT`).
+/// One more than the largest type code GGUF defines.
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/include/ggml.h enum ggml_type.
 const GGML_TYPE_COUNT: u32 = 44;
 
-/// The type codes ggml had and has removed, with the names they had. Their numbers are not given to other types.
+/// The type codes GGUF had and has removed, with the names they had. Their numbers are not given to other types.
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/include/ggml.h enum ggml_type (the commented-out entries).
 const REMOVED_TYPES: &[(u32, &str)] = &[
     (4, "Q4_2"),
@@ -92,12 +91,12 @@ const REMOVED_TYPES: &[(u32, &str)] = &[
     (38, "IQ4_NL_8_8"),
 ];
 
-/// The type codes ggml uses for values it computes with and does not mean to be stored (Q8_1 and Q8_K). A file that
+/// The type codes meant for intermediate values in a computation, not for storing (Q8_1 and Q8_K). A file that
 /// stores a tensor as one is read, with a warning.
 const INTERMEDIATE_TYPES: &[u32] = &[9, 15];
 
-/// The type codes whose layout in a file is worked out, not stated by ggml or confirmed against it (Q8_1, which no
-/// tool writes). A file that uses one is read, with a warning.
+/// The type codes whose layout in a file is worked out, not stated by the format or confirmed against a reference
+/// (Q8_1, which no tool writes). A file that uses one is read, with a warning.
 pub const UNSETTLED_TYPES: &[u32] = &[9];
 
 /// What a tensor's type code means to a reader ([`tensor_type`]).
@@ -106,11 +105,11 @@ pub const UNSETTLED_TYPES: &[u32] = &[9];
 pub enum TensorType {
     /// A format that files store.
     Stored(&'static GgmlType),
-    /// A format ggml uses for values it computes with; a file that stores it is read, with a warning.
+    /// A format meant for intermediate values in a computation; a file that stores it is read, with a warning.
     IntermediateOnly(&'static GgmlType),
-    /// A code ggml had and has removed, with the name it had. A tensor of it is refused: its layout is gone.
+    /// A code GGUF had and has removed, with the name it had. A tensor of it is refused: its layout is gone.
     Removed(&'static str),
-    /// A code only a fork of llama.cpp writes (PrismML's). A tensor of it is refused, as llama.cpp refuses it.
+    /// A code outside the format that only one fork writes (PrismML's). A tensor of it is refused.
     Fork(&'static GgmlType),
     /// A code that names nothing.
     Unknown,
@@ -180,7 +179,7 @@ pub fn read_file(path: &Path, options: &ReadOptions) -> Result<CanonicalFile> {
 /// with the tensors of its other parts added; a model of one file as it is.
 ///
 /// The parts are `parts` when given (a store that names them otherwise, such as Ollama's blobs: in order, the
-/// first being `path`), else the files named as llama.cpp names them beside `path`, which must then be
+/// first being `path`), else the files named by GGUF's split convention beside `path`, which must then be
 /// `<prefix>-00001-of-<NNNNN>.gguf`. The metadata is the first file's alone; each other part must carry its
 /// `split.no`; each tensor keeps its data in its own file.
 ///
@@ -364,7 +363,7 @@ fn to_usize(value: u64) -> usize {
 #[derive(Debug)]
 struct TensorInfo {
     name: String,
-    /// ggml order: innermost first.
+    /// GGUF order: innermost first.
     ne: Vec<u64>,
     dtype: DTypeId,
     /// Offset of the first byte from the start of the file.
@@ -869,8 +868,8 @@ fn check_metadata_recommendations(metadata: &Metadata, infos: &[TensorInfo], che
     );
 }
 
-/// Tells the user, once for each format, about a tensor format whose layout is not settled, and about one ggml
-/// does not mean to be stored.
+/// Tells the user, once for each format, about a tensor format whose layout is not settled, and about one
+/// meant for intermediate values only.
 fn surface_dtype_certainty(infos: &[TensorInfo], checker: &mut Checker) {
     let mut reported = HashSet::new();
     for info in infos {
@@ -905,7 +904,7 @@ fn surface_dtype_certainty(infos: &[TensorInfo], checker: &mut Checker) {
 /// records the original shape in the key `<name>.orig_shape`, an array of UINT64, outermost first. When the key is
 /// present and its element count matches, the reader returns that shape and removes the key from the model
 /// metadata. When the counts differ, it keeps the stored shape and warns. This is a convention of this library's
-/// ([`rules::GGUF_ORIG_SHAPE`]), not something llama.cpp writes or reads.
+/// ([`rules::GGUF_ORIG_SHAPE`]), not part of the GGUF format.
 fn apply_orig_shapes(tensors: &mut [CanonicalTensor], metadata: &mut Metadata, checker: &mut Checker) {
     let mut applied = HashSet::new();
     for tensor in tensors {

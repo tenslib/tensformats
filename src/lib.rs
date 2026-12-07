@@ -30,7 +30,7 @@
 //! | [`error`] | the error type, shared by the libraries built on this one |
 //! | [`policy`] | strict or lenient reading |
 //! | [`rules`] | the formats' rules, as they are checked |
-//! | [`gguf`] | `.gguf` files (llama.cpp) |
+//! | [`gguf`] | `.gguf` files (GGUF) |
 //! | [`safetensors`] | `.safetensors` files (Hugging Face) |
 //! | [`hf_dir`] | a Hugging Face model directory: config files and (possibly sharded) safetensors |
 //! | [`sentencepiece`] | a SentencePiece `tokenizer.model` (a vocabulary, not tensors) |
