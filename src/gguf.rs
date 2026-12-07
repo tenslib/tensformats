@@ -522,6 +522,11 @@ fn parse_metadata(cursor: &mut Cursor<'_>, count: u64, checker: &mut Checker) ->
     let mut metadata = Metadata::new();
     for index in 0..count {
         let key = cursor.string(&format!("metadata key #{index}"), checker)?;
+        if key.contains('\0') {
+            checker.check(&rules::GGUF_NO_NUL_IN_NAMES, false, || {
+                format!("the metadata key {key:?} contains a NUL byte")
+            })?;
+        }
         let type_code = cursor.u32(&format!("the type of {key:?}"), checker)?;
         let value_type = value_type(type_code, &key, checker)?;
         let value = parse_value(cursor, value_type, &key, checker)?;
@@ -691,6 +696,10 @@ fn parse_tensor_infos(cursor: &mut Cursor<'_>, count: u64, checker: &mut Checker
 
     for index in 0..count {
         let name = cursor.string(&format!("the name of tensor #{index}"), checker)?;
+        if name.contains('\0') {
+            checker
+                .check(&rules::GGUF_NO_NUL_IN_NAMES, false, || format!("tensor name {name:?} contains a NUL byte"))?;
+        }
 
         // Names are shorter than 64 bytes (GGML_MAX_NAME).
         // A non-ggml reader may accept longer names, up to
@@ -1143,6 +1152,21 @@ mod tests {
         let file = read(bytes, ReadPolicy::Lenient).unwrap();
         assert_eq!(file.metadata.get("b"), Some(&TypedValue::Bool(true)));
         assert_eq!(file.metadata.get("k"), Some(&TypedValue::U32(1)), "the first value is kept");
+    }
+
+    /// A NUL byte in a key or a tensor name is refused (llama.cpp's reader refuses the file); a lenient read keeps it.
+    #[test]
+    fn a_nul_byte_in_a_key_or_a_tensor_name_is_refused() {
+        for bytes in
+            [Builder::new().kv_u32("a\0b", 1).build(), Builder::new().kv_u32("k", 1).f32_tensor("w\0x", &[8]).build()]
+        {
+            assert_eq!(rule_of(read(bytes.clone(), ReadPolicy::Strict).unwrap_err()), rules::GGUF_NO_NUL_IN_NAMES.id);
+            assert!(read(bytes, ReadPolicy::Lenient).is_ok());
+        }
+        // A string value may hold one.
+        let mut value = 3u64.to_le_bytes().to_vec();
+        value.extend(b"a\0b");
+        assert!(read(Builder::new().kv_raw("s", 8, &value).build(), ReadPolicy::Strict).is_ok());
     }
 
     #[test]

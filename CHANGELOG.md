@@ -1,7 +1,9 @@
 # Changelog
 
-## 0.3.1
+## 0.3.2
 
+- A GGUF file whose metadata key or tensor name contains a NUL byte is refused (`gguf-no-nul-in-names`); a lenient
+  read keeps it with a warning. String values may still hold one.
 - The documentation describes the library in its own terms: what it reads and refuses, with no other reader as the
   measure.
 

@@ -73,6 +73,9 @@ rules! {
     /// GGUF: names appear once.
     GGUF_UNIQUE_NAMES = "gguf-unique-names", Reject,
         "no metadata key and no tensor name appears twice";
+    /// GGUF: no NUL byte in names (llama.cpp's reader refuses one).
+    GGUF_NO_NUL_IN_NAMES = "gguf-no-nul-in-names", Reject,
+        "no metadata key and no tensor name contains the byte 0 (a string value may)";
     /// GGUF: BOOL values.
     GGUF_BOOL = "gguf-bool", Reject,
         "a BOOL value is the byte 0 or 1";
