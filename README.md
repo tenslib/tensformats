@@ -66,7 +66,7 @@ the files they read; no model file is needed. It needs Rust 1.99 or later. The c
 
 ## Licence
 
-Copyright (c) 2026 goldnode and contributors.
+Copyright (c) 2026 Nick Reynolds (goldnode) and contributors.
 
 Licensed under either of
 

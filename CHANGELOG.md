@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- Built on tensmem 0.11.1 and tensmath-cuda 0.2.7 (was 0.11.0 and 0.2.2): GPU kernels for 4-bit NVFP4 and MXFP4
+  weights, faster prompts and long replies. No change to this crate's API.
+
 ## 0.3.2
 
 - A GGUF file whose metadata key or tensor name contains a NUL byte is refused (`gguf-no-nul-in-names`); a lenient
