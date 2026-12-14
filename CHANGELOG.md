@@ -1,8 +1,13 @@
 # Changelog
 
+## 0.3.4
+
+- Built on tensmem 0.11.2 and tensmath-cuda 0.2.8 (was 0.11.1 and 0.2.7), which can say whether the driver is
+  compiling kernels, for a program to explain a slow first run on a new GPU or driver. No change to this crate's API.
+
 ## 0.3.3
 
-- Built on tensmem 0.11.1 and tensmath-cuda 0.2.7 (was 0.11.0 and 0.2.2): GPU kernels for 4-bit NVFP4 and MXFP4
+- Built on tensmem 0.11.1, tensmath 0.1.2 and tensmath-cuda 0.2.7 (was 0.11.0, 0.1.1 and 0.2.1): GPU kernels for 4-bit NVFP4 and MXFP4
   weights, faster prompts and long replies. No change to this crate's API.
 
 ## 0.3.2
