@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.5
+
+- `gguf_write`: a GGUF writer (version 3, little-endian). `Layout` plans the whole file before any tensor's bytes
+  exist (the header, each tensor's offset, the size), so a converter can hand tensors over in any order and from any
+  thread (`GgufWriter::write_tensor`); the file is made under `<path>.partial` and renamed by `finish` once every tensor
+  is written, removed if dropped unfinished. Laid out as the common GGUF writers lay files out, so that reading a file
+  and writing it again gives the same bytes. Refused before anything is written: names over 63 bytes, more than four
+  dimensions, rows that are not whole blocks, formats GGUF does not store, duplicate names, an alignment that is not a
+  power of two of at least 8, and metadata values GGUF cannot hold. `write_file` writes a whole `CanonicalFile`.
+- The feature `metal`, for a program that computes on an Apple GPU: tensmath-metal's error converts into this
+  library's (the GPU named `metal:0`), as tensmath-cuda's does with `cuda`.
+- Built on tensmem 0.11.3, tensmath-cuda 0.2.9 and tensmath 0.1.4.
+
 ## 0.3.4
 
 - Built on tensmem 0.11.2 and tensmath-cuda 0.2.8 (was 0.11.1 and 0.2.7), which can say whether the driver is

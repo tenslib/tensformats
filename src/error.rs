@@ -136,6 +136,26 @@ impl From<tensmath_cuda::Error> for Error {
     }
 }
 
+/// tensmath-metal's error is this library's, as tensmath-cuda's is: a call its kernels do not take (or sizes that do
+/// not fit) as [`Error::Unsupported`] with no path, and the GPU's own failures as tensmem words them
+/// ([`Error::Mem`]), the GPU named `metal:0`.
+#[cfg(feature = "metal")]
+impl From<tensmath_metal::Error> for Error {
+    fn from(error: tensmath_metal::Error) -> Self {
+        use tensmath_metal::Error as E;
+        use tensmem::{DeviceId, DeviceKind, MemError};
+        let device = DeviceId::new(DeviceKind::Metal, 0);
+        match error {
+            E::Unsupported { detail } | E::Shape(detail) => Error::Unsupported { path: PathBuf::new(), detail },
+            E::OutOfBounds { offset, len, size } => Error::Mem(MemError::OutOfBounds { offset, len, size }),
+            E::NoDevice(reason) => Error::Mem(MemError::DeviceUnavailable { device, reason }),
+            E::Compile(message) => Error::Mem(MemError::Driver { device, call: "compiling the kernels", message }),
+            E::Metal(message) => Error::Mem(MemError::Driver { device, call: "running the kernels", message }),
+            other => Error::Unsupported { path: PathBuf::new(), detail: other.to_string() },
+        }
+    }
+}
+
 /// Shorthand for `Result<T, Error>`.
 pub type Result<T> = std::result::Result<T, Error>;
 
