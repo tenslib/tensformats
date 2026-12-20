@@ -1,6 +1,6 @@
 [package]
 name = "tensformats"
-version = "0.3.5"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Model files (GGUF, safetensors, Hugging Face directories, SentencePiece models) read into one description, checked against their formats' rules as they are read."
@@ -23,15 +23,15 @@ metal = ["dep:tensmath-metal"]
 # Our own memory layer: the files are mapped (tensmem::mmap) and the tensors' bytes are its buffers. Named by its gitea
 # URL and tag; in the side-by-side workspace .cargo/config.toml (a local setting, in no repository) patches it to the
 # sibling checkout.
-tensmem = { version = "0.11.3" }
+tensmem = { version = "0.12.0" }
 # The arithmetic library, for its list of number formats (`DTypeId`: what a GGUF type code and a safetensors dtype
 # name mean) and its error, which becomes this library's `Error::Unsupported`, so that the libraries built on both
 # pass one error type. Named and patched as tensmem is.
-tensmath = { version = "0.1.4" }
+tensmath = { version = "0.2.0" }
 # The GPU arithmetic's error type, for its conversion into this library's error: only with the feature `cuda`.
-tensmath-cuda = { version = "0.2.9", optional = true }
+tensmath-cuda = { version = "0.3.0", optional = true }
 # The Apple GPU arithmetic's error type, for its conversion: only with the feature `metal`.
-tensmath-metal = { version = "0.1.0", optional = true }
+tensmath-metal = { version = "0.2.0", optional = true }
 # JSON: safetensors headers, Hugging Face config.json and its siblings.
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: every number is parsed to the nearest f64, as Python's json module does. preserve_order: a JSON

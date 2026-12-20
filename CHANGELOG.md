@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Built on tensmem 0.12.0, tensmath 0.2.0, tensmath-cuda 0.3.0 and tensmath-metal 0.2.0 (was 0.11.3, 0.1.4, 0.2.9 and
+  0.1.0): breaking, since tensformats' API carries tensmem's and tensmath's types. tensmath 0.2.0 adds the Q8_1 packing
+  (Q4_1 and Q5_1 in the fast mode). Nothing else in tensformats changed.
+
 ## 0.3.5
 
 - `gguf_write`: a GGUF writer (version 3, little-endian). `Layout` plans the whole file before any tensor's bytes
