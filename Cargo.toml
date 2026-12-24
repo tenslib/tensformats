@@ -29,7 +29,7 @@ tensmem = { version = "0.12.0" }
 # pass one error type. Named and patched as tensmem is.
 tensmath = { version = "0.2.0" }
 # The GPU arithmetic's error type, for its conversion into this library's error: only with the feature `cuda`.
-tensmath-cuda = { version = "0.3.0", optional = true }
+tensmath-cuda = { version = "0.3.1", optional = true }
 # The Apple GPU arithmetic's error type, for its conversion: only with the feature `metal`.
 tensmath-metal = { version = "0.2.0", optional = true }
 # JSON: safetensors headers, Hugging Face config.json and its siblings.
