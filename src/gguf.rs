@@ -48,6 +48,7 @@ use tensmem::Buffer;
 
 use crate::canonical::{ArrayValue, CanonicalFile, CanonicalTensor, Metadata, Provenance, TensorData, TypedValue};
 use crate::error::Result;
+use crate::header::{FileHeader, HeaderStart, TensorFormat, TensorHeader};
 use tensmath::dtype::GgmlType;
 use tensmath::{DTypeId, DTypeKind};
 
@@ -203,11 +204,27 @@ pub fn read_file(path: &Path, options: &ReadOptions) -> Result<CanonicalFile> {
 // UPSTREAM llama.cpp 7bcbc04fbf47 src/llama-model-loader.cpp, the `llama_model_loader` constructor: how it finds and
 // checks a split model's parts. Its other way of splitting (`--shard` files) is not read.
 pub fn join_parts(
-    mut first: CanonicalFile,
+    first: CanonicalFile,
     path: &Path,
     parts: &[PathBuf],
     options: &ReadOptions,
 ) -> Result<CanonicalFile> {
+    join_parts_counted(first, path, parts, options).map(|(file, _)| file)
+}
+
+/// [`join_parts`], and how many of the model's tensors each part holds, in the parts' order: the first so many of
+/// [`CanonicalFile::tensors`] are the first part's, the next the second's, and so on. One count for a model of one file.
+///
+/// # Errors
+///
+/// As for [`join_parts`].
+pub fn join_parts_counted(
+    mut first: CanonicalFile,
+    path: &Path,
+    parts: &[PathBuf],
+    options: &ReadOptions,
+) -> Result<(CanonicalFile, Vec<usize>)> {
+    let mut counts = vec![first.tensors.len()];
     let malformed =
         |at: &Path, detail: String| crate::Error::Malformed { path: at.to_path_buf(), format: "gguf", detail };
     let u16_key = |file: &CanonicalFile, key: &str, at: &Path| -> Result<Option<u16>> {
@@ -225,7 +242,7 @@ pub fn join_parts(
                 format!("{} files were given, but the model is not split (no split.count over 1)", parts.len()),
             ));
         }
-        return Ok(first);
+        return Ok((first, counts));
     }
     match u16_key(&first, "split.no", path)? {
         Some(0) => {}
@@ -275,6 +292,7 @@ pub fn join_parts(
                 ));
             }
         }
+        counts.push(part.tensors.len());
         for tensor in part.tensors {
             if !names.insert(tensor.name.clone()) {
                 return Err(malformed(part_path, format!("tensor {} is in more than one part", tensor.name)));
@@ -312,7 +330,7 @@ pub fn join_parts(
             message: "the model has quantised tensors but no general.quantization_version".into(),
         });
     }
-    Ok(first)
+    Ok((first, counts))
 }
 
 /// Reads a GGUF file that is already in a CPU buffer. `path` is only used in messages.
@@ -338,7 +356,7 @@ pub fn read_buffer(buffer: Arc<Buffer>, path: &Path, options: &ReadOptions) -> R
     }
 
     let mut metadata = header.metadata;
-    apply_orig_shapes(&mut tensors, &mut metadata, &mut checker);
+    apply_orig_shapes(tensors.iter_mut().map(|t| (t.name.as_str(), &mut t.shape)), &mut metadata, &mut checker);
 
     Ok(CanonicalFile {
         tensors,
@@ -380,21 +398,49 @@ struct Header {
 }
 
 /// A bounds-checked reader over the file's bytes. Every read either succeeds or returns an error
-/// naming what was being read; nothing past the end of the file is ever touched.
+/// naming what was being read; nothing past the end of the bytes is ever touched.
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
     big_endian: bool,
+    /// The whole file's length: the bytes', or more where they are only its start (`u64::MAX` where it is not known).
+    file_len: u64,
+    /// Set by a read that failed because the bytes end and not the file: how many bytes of the file it needs.
+    short: Option<u64>,
 }
 
 impl<'a> Cursor<'a> {
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
+    fn new(bytes: &'a [u8], file_len: u64) -> Self {
+        Cursor { bytes, pos: 0, big_endian: false, file_len, short: None }
+    }
+
+    /// What is left of the file.
+    fn remaining(&self) -> u64 {
+        self.file_len - self.pos as u64
+    }
+
+    /// Whether `n` more bytes are there; an error where they are in the file and not among the bytes (`short` says how
+    /// many are needed), and `false` where the file does not have them.
+    // Asked of every value and string of a header, of which a vocabulary has hundreds of thousands: only the common answer is
+    // inlined. (With all of it here, headers read 11 to 20% slower.)
+    #[inline]
+    fn has(&mut self, n: u64, what: &str, checker: &Checker) -> Result<bool> {
+        if n <= (self.bytes.len() - self.pos) as u64 { Ok(true) } else { self.lacks(n, what, checker) }
+    }
+
+    /// [`Cursor::has`] where the bytes do not have `n` more.
+    #[cold]
+    fn lacks(&mut self, n: u64, what: &str, checker: &Checker) -> Result<bool> {
+        if n > self.remaining() {
+            return Ok(false);
+        }
+        self.short = Some(self.pos as u64 + n);
+        Err(checker.malformed(FORMAT, format!("the bytes given end inside {what}")))
     }
 
     /// The next `n` bytes, or a "file ends inside ..." error.
     fn take(&mut self, n: usize, what: &str, checker: &Checker) -> Result<&'a [u8]> {
-        if n > self.remaining() {
+        if !self.has(n as u64, what, checker)? {
             return Err(checker.malformed(
                 FORMAT,
                 format!(
@@ -441,7 +487,8 @@ impl Cursor<'_> {
     fn string(&mut self, what: &str, checker: &Checker) -> Result<String> {
         let len = self.u64(what, checker)?;
         // Every length is bounded by what is left of the file before anything is allocated.
-        checker.require(&rules::GGUF_LENGTH_FITS, len <= self.remaining() as u64, || {
+        let fits = self.has(len, what, checker)?;
+        checker.require(&rules::GGUF_LENGTH_FITS, fits, || {
             format!("{what} claims {len} bytes, but only {} remain in the file", self.remaining())
         })?;
         let raw = self.take(len as usize, what, checker)?;
@@ -451,25 +498,127 @@ impl Cursor<'_> {
 
     /// Checks a count of items before allocating room for them. `min_item_bytes` is the smallest
     /// size one item can have in the file, so `count * min_item_bytes` must fit in what is left.
-    fn check_count(&self, count: u64, min_item_bytes: u64, what: &str, checker: &Checker) -> Result<()> {
+    fn check_count(&mut self, count: u64, min_item_bytes: u64, what: &str, checker: &Checker) -> Result<()> {
         // Every count is bounded by what is left of the file before anything is allocated (a corrupt count could
         // otherwise ask for terabytes).
-        let needed = count.checked_mul(min_item_bytes);
-        checker.require(&rules::GGUF_LENGTH_FITS, needed.is_some_and(|n| n <= self.remaining() as u64), || {
+        let fits = match count.checked_mul(min_item_bytes) {
+            Some(needed) => self.has(needed, what, checker)?,
+            None => false,
+        };
+        checker.require(&rules::GGUF_LENGTH_FITS, fits, || {
             format!("{what} is {count}, which cannot fit in the {} bytes left in the file", self.remaining())
         })
     }
 }
 
+/// The header as it is written, before the tensors' places are worked out.
+struct RawHeader {
+    version: u32,
+    metadata: Metadata,
+    alignment: u64,
+    infos: Vec<RawTensorInfo>,
+    /// Where it ends.
+    end: u64,
+}
+
 /// Parses everything up to the tensor data, applying the GGUF rules.
 fn parse_header(bytes: &[u8], checker: &mut Checker) -> Result<Header> {
-    let mut cursor = Cursor { bytes, pos: 0, big_endian: false };
+    let raw = parse_raw_header(&mut Cursor::new(bytes, bytes.len() as u64), false, checker)?;
+    let infos = place_tensors(bytes, raw.end, raw.alignment, raw.infos, checker)?;
+    check_metadata_recommendations(&raw.metadata, infos.iter().map(|t| t.dtype), checker);
+    surface_dtype_certainty(infos.iter().map(|t| (t.dtype, t.name.as_str())), checker);
+    Ok(Header { version: raw.version, metadata: raw.metadata, infos })
+}
 
+/// Reads the header of the GGUF file that `bytes` are the start of ([`crate::header::read_start`]), `file_len` long where
+/// that is known.
+pub(crate) fn read_start(
+    bytes: &[u8],
+    file_len: Option<u64>,
+    path: &Path,
+    options: &ReadOptions,
+) -> Result<HeaderStart> {
+    let mut checker = Checker::new(path, options.policy);
+    let mut cursor = Cursor::new(bytes, file_len.unwrap_or(u64::MAX));
+    let raw = match parse_raw_header(&mut cursor, true, &mut checker) {
+        Ok(raw) => raw,
+        Err(error) => return cursor.short.map_or(Err(error), |at_least| Ok(HeaderStart::NeedsMore { at_least })),
+    };
+    // As `place_tensors`, for what the header itself says.
+    let data_start = raw.end.div_ceil(raw.alignment).checked_mul(raw.alignment);
+    let mut tensors = Vec::with_capacity(raw.infos.len());
+    // Where the next tensor should be; not known after one whose size is not.
+    let mut expected_offset = Some(0u64);
+    for info in raw.infos {
+        checker.check(&rules::GGUF_OFFSET_ALIGNED, info.offset % raw.alignment == 0, || {
+            format!("{:?} is at offset {}, not a multiple of the alignment {}", info.name, info.offset, raw.alignment)
+        })?;
+        let len = info.stored.map(|(_, nbytes)| nbytes);
+        let offset = data_start.and_then(|start| start.checked_add(info.offset));
+        // A place past what 64 bits count is in no file, however long.
+        let end = offset.and_then(|start| start.checked_add(len.unwrap_or(0)));
+        checker.require(&rules::GGUF_DATA_IN_FILE, end.is_some(), || {
+            format!("{:?} is at offset {}, past the end of any file", info.name, info.offset)
+        })?;
+        if let Some(expected) = expected_offset {
+            checker.check(&rules::GGUF_OFFSETS_IN_ORDER, info.offset == expected, || {
+                format!("{:?} is at offset {}; ggml expects {expected}", info.name, info.offset)
+            })?;
+        }
+        expected_offset = len.and_then(|len| (info.offset + len).div_ceil(raw.alignment).checked_mul(raw.alignment));
+        tensors.push(TensorHeader {
+            format: match info.stored {
+                Some((dtype, _)) => TensorFormat::Known(dtype),
+                None => TensorFormat::Unknown { name: type_name(info.code), code: Some(info.code) },
+            },
+            name: info.name,
+            shape: info.ne.iter().rev().copied().collect(),
+            offset: offset.expect("checked just above"),
+            len,
+        });
+    }
+    let known = |t: &TensorHeader| match t.format {
+        TensorFormat::Known(dtype) => Some(dtype),
+        TensorFormat::Unknown { .. } => None,
+    };
+    let mut metadata = raw.metadata;
+    check_metadata_recommendations(&metadata, tensors.iter().filter_map(known), &mut checker);
+    surface_dtype_certainty(tensors.iter().filter_map(|t| Some((known(t)?, t.name.as_str()))), &mut checker);
+    apply_orig_shapes(tensors.iter_mut().map(|t| (t.name.as_str(), &mut t.shape)), &mut metadata, &mut checker);
+    Ok(HeaderStart::Whole(FileHeader {
+        format_id: FORMAT,
+        version: Some(raw.version),
+        metadata,
+        // A file without tensors may end without the padding.
+        data_start: if tensors.is_empty() {
+            raw.end
+        } else {
+            data_start.expect("a tensor's place was worked out from it")
+        },
+        tensors,
+        warnings: checker.into_warnings(),
+    }))
+}
+
+/// The name of a type code that is not read: a removed one's, a fork's, or its number.
+fn type_name(code: u32) -> String {
+    match tensor_type(code) {
+        TensorType::Removed(name) => name.into(),
+        TensorType::Fork(ggml) => ggml.name.into(),
+        _ => format!("type {code}"),
+    }
+}
+
+/// Parses the header as it is written. With `keep_unknown`, a lenient read keeps a tensor of a type that is not read, without
+/// its size.
+fn parse_raw_header(cursor: &mut Cursor<'_>, keep_unknown: bool, checker: &mut Checker) -> Result<RawHeader> {
     // The file starts with the magic "GGUF".
-    checker.require(&rules::GGUF_MAGIC, bytes.starts_with(MAGIC), || {
-        let start = &bytes[..bytes.len().min(4)];
-        format!("the file starts with {start:02x?}, not \"GGUF\"")
-    })?;
+    let start = &cursor.bytes[..cursor.bytes.len().min(4)];
+    if MAGIC.starts_with(start) {
+        cursor.has(4, "the magic bytes", checker)?;
+    }
+    checker
+        .require(&rules::GGUF_MAGIC, start == MAGIC, || format!("the file starts with {start:02x?}, not \"GGUF\""))?;
     cursor.pos = MAGIC.len();
 
     // The version is read little-endian first. If its low 16 bits are zero, the file is (very probably)
@@ -497,13 +646,13 @@ fn parse_header(bytes: &[u8], checker: &mut Checker) -> Result<Header> {
     // value: 13 bytes. The smallest tensor info is an empty name (8), n_dims (4), type (4) and offset
     // (8): 24 bytes.
     cursor.check_count(kv_count, 13, "the metadata count", checker)?;
-    let metadata = parse_metadata(&mut cursor, kv_count, checker)?;
+    let metadata = parse_metadata(cursor, kv_count, checker)?;
     let alignment = alignment_from(&metadata, checker)?;
 
     cursor.check_count(tensor_count, 24, "the tensor count", checker)?;
-    let raw_infos = parse_tensor_infos(&mut cursor, tensor_count, checker)?;
+    let infos = parse_tensor_infos(cursor, tensor_count, keep_unknown, checker)?;
 
-    if cursor.big_endian && !raw_infos.is_empty() {
+    if cursor.big_endian && !infos.is_empty() {
         return Err(checker.unsupported(
             "big-endian GGUF tensor data: how quantised blocks are byte-swapped is not settled, and llama.cpp \
              refuses these files too"
@@ -511,10 +660,7 @@ fn parse_header(bytes: &[u8], checker: &mut Checker) -> Result<Header> {
         ));
     }
 
-    let infos = place_tensors(bytes, cursor.pos as u64, alignment, raw_infos, checker)?;
-    check_metadata_recommendations(&metadata, &infos, checker);
-    surface_dtype_certainty(&infos, checker);
-    Ok(Header { version, metadata, infos })
+    Ok(RawHeader { version, metadata, alignment, infos, end: cursor.pos as u64 })
 }
 
 /// Reads `count` metadata entries.
@@ -682,17 +828,24 @@ fn alignment_from(metadata: &Metadata, checker: &mut Checker) -> Result<u64> {
 struct RawTensorInfo {
     name: String,
     ne: Vec<u64>,
-    ggml: &'static GgmlType,
-    dtype: DTypeId,
+    code: u32,
+    /// Its format and size in bytes; `None` for a type that is not read.
+    stored: Option<(DTypeId, u64)>,
     offset: u64,
-    nbytes: u64,
 }
 
 /// Reads `count` tensor-info entries and checks each one on its own.
-fn parse_tensor_infos(cursor: &mut Cursor<'_>, count: u64, checker: &mut Checker) -> Result<Vec<RawTensorInfo>> {
+fn parse_tensor_infos(
+    cursor: &mut Cursor<'_>,
+    count: u64,
+    keep_unknown: bool,
+    checker: &mut Checker,
+) -> Result<Vec<RawTensorInfo>> {
     let lenient = checker.policy() == ReadPolicy::Lenient;
     let mut seen = HashSet::new();
     let mut infos = Vec::with_capacity(count as usize);
+    // The types met that are not read, what is wrong with the first tensor of each, and how many more there are.
+    let mut unknown: Vec<(u32, String, usize)> = Vec::new();
 
     for index in 0..count {
         let name = cursor.string(&format!("the name of tensor #{index}"), checker)?;
@@ -757,7 +910,7 @@ fn parse_tensor_infos(cursor: &mut Cursor<'_>, count: u64, checker: &mut Checker
             TensorType::Stored(ggml) | TensorType::IntermediateOnly(ggml) => Some(ggml),
             _ => None,
         };
-        checker.require(&rules::GGUF_TENSOR_TYPE, ggml.is_some(), || match tensor_type(type_code) {
+        let refused = || match tensor_type(type_code) {
             TensorType::Fork(t) => format!(
                 "{name:?} uses ggml type {} ({type_code}), which only PrismML's fork of llama.cpp writes; llama.cpp \
                  itself does not read it either",
@@ -767,8 +920,20 @@ fn parse_tensor_infos(cursor: &mut Cursor<'_>, count: u64, checker: &mut Checker
                 format!("{name:?} uses ggml type {removed} ({type_code}), which ggml has removed")
             }
             _ => format!("{name:?} uses unknown ggml type code {type_code}"),
-        })?;
-        let ggml = ggml.expect("checked just above");
+        };
+        let Some(ggml) = ggml else {
+            // Nothing can be read of its data, but a header alone can still say that the tensor is there.
+            if !(keep_unknown && lenient) {
+                return Err(checker.violation(&rules::GGUF_TENSOR_TYPE, refused()));
+            }
+            match unknown.iter_mut().find(|(code, ..)| *code == type_code) {
+                Some((_, _, more)) => *more += 1,
+                None => unknown.push((type_code, refused(), 0)),
+            }
+            let offset = cursor.u64(&format!("the offset of {name:?}"), checker)?;
+            infos.push(RawTensorInfo { name, ne, code: type_code, stored: None, offset });
+            continue;
+        };
         let dtype = ggml.dtype;
         // A block format's geometry; any other format is one element of whole bytes at a time.
         let (block_elements, block_bytes) = match dtype.info().block {
@@ -786,7 +951,15 @@ fn parse_tensor_infos(cursor: &mut Cursor<'_>, count: u64, checker: &mut Checker
             .require(&rules::GGUF_DIMENSIONS, nbytes.is_some(), || format!("the byte size of {name:?} overflows"))?;
 
         let offset = cursor.u64(&format!("the offset of {name:?}"), checker)?;
-        infos.push(RawTensorInfo { name, ne, ggml, dtype, offset, nbytes: nbytes.expect("checked just above") });
+        let stored = Some((dtype, nbytes.expect("checked just above")));
+        infos.push(RawTensorInfo { name, ne, code: type_code, stored, offset });
+    }
+    // Said once a type.
+    for (_, first, more) in unknown {
+        checker.check(&rules::GGUF_TENSOR_TYPE, false, || match more {
+            0 => first,
+            _ => format!("{first}; so do {more} more"),
+        })?;
     }
     Ok(infos)
 }
@@ -819,6 +992,7 @@ fn place_tensors(
     let mut placed = Vec::with_capacity(raw.len());
     let mut expected_offset = 0u64;
     for info in raw {
+        let (dtype, nbytes) = info.stored.expect("a tensor of a type that is not read was refused");
         // Each offset is a multiple of ALIGNMENT. The data is
         // still where the offset says, so a lenient read can use it.
         checker.check(&rules::GGUF_OFFSET_ALIGNED, info.offset % alignment == 0, || {
@@ -826,11 +1000,11 @@ fn place_tensors(
         })?;
 
         // data_start + offset + nbytes <= file size, checked before the bytes are used.
-        let end = data_start.checked_add(info.offset).and_then(|start| start.checked_add(info.nbytes));
+        let end = data_start.checked_add(info.offset).and_then(|start| start.checked_add(nbytes));
         checker.require(&rules::GGUF_DATA_IN_FILE, end.is_some_and(|e| e <= file_len), || {
             format!(
-                "{:?} ({} bytes at offset {}) runs past the end of the {file_len}-byte file",
-                info.name, info.nbytes, info.offset
+                "{:?} ({nbytes} bytes at offset {}) runs past the end of the {file_len}-byte file",
+                info.name, info.offset
             )
         })?;
 
@@ -838,11 +1012,11 @@ fn place_tensors(
         let in_order = checker.check(&rules::GGUF_OFFSETS_IN_ORDER, info.offset == expected_offset, || {
             format!("{:?} is at offset {}; ggml expects {expected_offset}", info.name, info.offset)
         })?;
-        let padded_end = (info.offset + info.nbytes).div_ceil(alignment) * alignment;
+        let padded_end = (info.offset + nbytes).div_ceil(alignment) * alignment;
         if in_order {
             // The padding after each tensor is zero.
             // The last tensor's padding may be missing at the end of the file.
-            let pad_start = data_start + info.offset + info.nbytes;
+            let pad_start = data_start + info.offset + nbytes;
             let pad_end = (data_start + padded_end).min(file_len);
             let pad = &bytes[pad_start as usize..pad_end as usize];
             checker.check(&rules::GGUF_ZERO_PADDING, pad.iter().all(|&b| b == 0), || {
@@ -851,25 +1025,28 @@ fn place_tensors(
         }
         expected_offset = padded_end;
 
-        let _ = info.ggml; // kept on RawTensorInfo for the messages above and future use
         placed.push(TensorInfo {
             name: info.name,
             ne: info.ne,
-            dtype: info.dtype,
+            dtype,
             absolute_offset: data_start + info.offset,
-            nbytes: info.nbytes,
+            nbytes,
         });
     }
     Ok(placed)
 }
 
 /// Warnings for recommended keys that are missing.
-fn check_metadata_recommendations(metadata: &Metadata, infos: &[TensorInfo], checker: &mut Checker) {
+fn check_metadata_recommendations(
+    metadata: &Metadata,
+    mut dtypes: impl Iterator<Item = DTypeId>,
+    checker: &mut Checker,
+) {
     // general.architecture is present, and general.quantization_version when any tensor is quantised.
     let _ = checker.check(&rules::GGUF_GENERAL_KEYS, metadata.contains_key("general.architecture"), || {
         "general.architecture is missing, so the model type is unknown".into()
     });
-    let quantised = infos.iter().any(|t| t.dtype.info().kind == DTypeKind::Block);
+    let quantised = dtypes.any(|dtype| dtype.info().kind == DTypeKind::Block);
     let _ = checker.check(
         &rules::GGUF_GENERAL_KEYS,
         !quantised || metadata.contains_key("general.quantization_version"),
@@ -879,29 +1056,26 @@ fn check_metadata_recommendations(metadata: &Metadata, infos: &[TensorInfo], che
 
 /// Tells the user, once for each format, about a tensor format whose layout is not settled, and about one
 /// meant for intermediate values only.
-fn surface_dtype_certainty(infos: &[TensorInfo], checker: &mut Checker) {
+fn surface_dtype_certainty<'a>(infos: impl Iterator<Item = (DTypeId, &'a str)>, checker: &mut Checker) {
     let mut reported = HashSet::new();
-    for info in infos {
-        if !reported.insert(info.dtype) {
+    for (dtype, name) in infos {
+        if !reported.insert(dtype) {
             continue;
         }
-        let Some(ggml) = info.dtype.ggml_type() else { continue };
+        let Some(ggml) = dtype.ggml_type() else { continue };
         if UNSETTLED_TYPES.contains(&ggml.code) {
             checker.warn(
                 None,
                 format!(
-                    "the layout of ggml type {} is worked out, not stated by ggml or confirmed against it (used by {:?})",
-                    ggml.name, info.name
+                    "the layout of ggml type {} is worked out, not stated by ggml or confirmed against it (used by {name:?})",
+                    ggml.name
                 ),
             );
         }
         if INTERMEDIATE_TYPES.contains(&ggml.code) {
             checker.warn(
                 None,
-                format!(
-                    "ggml type {} is meant for intermediate values only, but {:?} is stored as it",
-                    ggml.name, info.name
-                ),
+                format!("ggml type {} is meant for intermediate values only, but {name:?} is stored as it", ggml.name),
             );
         }
     }
@@ -914,22 +1088,26 @@ fn surface_dtype_certainty(infos: &[TensorInfo], checker: &mut Checker) {
 /// present and its element count matches, the reader returns that shape and removes the key from the model
 /// metadata. When the counts differ, it keeps the stored shape and warns. This is a convention of this library's
 /// ([`rules::GGUF_ORIG_SHAPE`]), not part of the GGUF format.
-fn apply_orig_shapes(tensors: &mut [CanonicalTensor], metadata: &mut Metadata, checker: &mut Checker) {
+fn apply_orig_shapes<'a>(
+    tensors: impl Iterator<Item = (&'a str, &'a mut Vec<u64>)>,
+    metadata: &mut Metadata,
+    checker: &mut Checker,
+) {
     let mut applied = HashSet::new();
-    for tensor in tensors {
-        let key = format!("{}.orig_shape", tensor.name);
+    for (name, stored) in tensors {
+        let key = format!("{name}.orig_shape");
         let Some(value) = metadata.get(&key) else { continue };
         let shape = value.as_array().and_then(ArrayValue::to_u64_vec);
         // The product is the file's to choose: one that overflows matches no tensor.
         let count = |shape: &[u64]| shape.iter().try_fold(1u64, |product, &d| product.checked_mul(d));
         match shape {
-            Some(shape) if count(&shape) == Some(tensor.element_count()) => {
-                tensor.shape = shape;
+            Some(shape) if count(&shape) == count(stored) => {
+                *stored = shape;
                 applied.insert(key);
             }
             _ => {
                 let _ = checker.check(&rules::GGUF_ORIG_SHAPE, false, || {
-                    format!("{key} is {value}, which does not match the stored shape {:?}; keeping that", tensor.shape)
+                    format!("{key} is {value}, which does not match the stored shape {stored:?}; keeping that")
                 });
             }
         }
@@ -1067,6 +1245,10 @@ mod tests {
         assert_eq!(file.metadata.get("x.n"), Some(&TypedValue::U32(7)), "the first part's metadata");
         let d: Vec<u8> = file.tensor("d").unwrap().data.bytes().unwrap().to_vec();
         assert_eq!(d, [0f32.to_le_bytes(), 1f32.to_le_bytes()].concat(), "each tensor's data from its own file");
+
+        let first = read_file(&names[0], &ReadOptions::default()).unwrap();
+        let (_, counts) = join_parts_counted(first, &names[0], &[], &ReadOptions::default()).unwrap();
+        assert_eq!(counts, [2, 1, 1], "the tensors of each part");
 
         // Ollama's blobs: no part names, the list given in order.
         let blobs: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("sha256-{i:064}"))).collect();

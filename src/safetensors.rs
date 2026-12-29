@@ -45,6 +45,7 @@ use tensmem::Buffer;
 
 use crate::canonical::{CanonicalFile, CanonicalTensor, Metadata, Provenance, TensorData, TypedValue};
 use crate::error::Result;
+use crate::header::{FileHeader, HeaderStart, TensorFormat, TensorHeader};
 use crate::policy::{Checker, ReadOptions, ReadPolicy, SAFETENSORS_HEADER_LIMIT};
 use crate::rules;
 
@@ -74,7 +75,114 @@ pub fn read_buffer(buffer: Arc<Buffer>, path: &Path, options: &ReadOptions) -> R
     let mut checker = Checker::new(path, options.policy);
     let bytes = buffer.as_host_slice().ok_or_else(|| checker.unsupported("the buffer is not in CPU memory".into()))?;
     let file_len = bytes.len() as u64;
+    let Some(header) = parse_header(bytes, file_len, false, options, &mut checker)? else {
+        unreachable!("a header that the file does not hold was refused");
+    };
+    let RawHeader { entries, metadata, buffer_start } = header;
+    let placed = place_tensors(entries, Some(file_len - buffer_start), &mut checker)?;
+    let mut tensors = Vec::with_capacity(placed.len());
+    for entry in placed {
+        let Dtype::Known { id, .. } = entry.dtype else {
+            unreachable!("a tensor of a dtype that is not known was refused");
+        };
+        // Inside the buffer, as `place_tensors` checked.
+        let (offset, len) = ((buffer_start + entry.begin) as usize, (entry.end - entry.begin) as usize);
+        tensors.push(CanonicalTensor {
+            name: entry.name,
+            dtype: id,
+            shape: entry.shape,
+            data: TensorData::new(Arc::clone(&buffer), offset, len)?,
+            attrs: Metadata::new(),
+        });
+    }
 
+    Ok(CanonicalFile {
+        tensors,
+        metadata,
+        provenance: Provenance {
+            format_id: FORMAT,
+            version: None,
+            source_path: path.to_path_buf(),
+            warnings: checker.into_warnings(),
+        },
+    })
+}
+
+/// Reads the header of the safetensors file that `bytes` are the start of ([`crate::header::read_start`]), `file_len` long
+/// where that is known.
+pub(crate) fn read_start(
+    bytes: &[u8],
+    file_len: Option<u64>,
+    path: &Path,
+    options: &ReadOptions,
+) -> Result<HeaderStart> {
+    let mut checker = Checker::new(path, options.policy);
+    let Some(header) = parse_header(bytes, file_len.unwrap_or(u64::MAX), true, options, &mut checker)? else {
+        // The length is there: it tells the format.
+        let length = bytes.first_chunk::<8>().map_or(0, |raw| u64::from_le_bytes(*raw));
+        return Ok(HeaderStart::NeedsMore { at_least: 8 + length });
+    };
+    let RawHeader { entries, metadata, buffer_start } = header;
+    // The dtypes met that are not known, the first tensor of each, and how many more there are.
+    let mut unknown: Vec<(&str, &str, usize)> = Vec::new();
+    for entry in &entries {
+        let Dtype::Unknown(dtype) = &entry.dtype else { continue };
+        match unknown.iter_mut().find(|(name, ..)| name == dtype) {
+            Some((_, _, more)) => *more += 1,
+            None => unknown.push((dtype, &entry.name, 0)),
+        }
+    }
+    for (dtype, tensor, more) in unknown {
+        let others = if more > 0 { format!("; so do {more} more") } else { String::new() };
+        let problem =
+            format!("tensor {tensor:?} has dtype {dtype:?}, which is not a dtype name this reader knows{others}");
+        checker.warn(Some(&rules::ST_DTYPE), problem);
+    }
+    let mut tensors = Vec::with_capacity(entries.len());
+    for entry in place_tensors(entries, None, &mut checker)? {
+        // A place past what 64 bits count is in no file, however long.
+        let end = buffer_start.checked_add(entry.end);
+        checker.require(&rules::ST_DATA_TILES, end.is_some(), || {
+            format!("tensor {:?} ends at byte {} of the buffer, past the end of any file", entry.name, entry.end)
+        })?;
+        tensors.push(TensorHeader {
+            name: entry.name,
+            format: match entry.dtype {
+                Dtype::Known { id, .. } => TensorFormat::Known(id),
+                Dtype::Unknown(name) => TensorFormat::Unknown { name, code: None },
+            },
+            shape: entry.shape,
+            offset: buffer_start + entry.begin,
+            len: Some(entry.end - entry.begin),
+        });
+    }
+    Ok(HeaderStart::Whole(FileHeader {
+        format_id: FORMAT,
+        version: None,
+        metadata,
+        tensors,
+        data_start: buffer_start,
+        warnings: checker.into_warnings(),
+    }))
+}
+
+/// The header as it is written, before the tensors' ranges are checked.
+struct RawHeader {
+    entries: Vec<Entry>,
+    metadata: Metadata,
+    /// Where the byte buffer begins.
+    buffer_start: u64,
+}
+
+/// Parses the header of a file of `file_len` bytes, of which `bytes` are the start; `None` where they end inside it and the
+/// file does not. With `keep_unknown`, a lenient read keeps a tensor of a dtype that is not known.
+fn parse_header(
+    bytes: &[u8],
+    file_len: u64,
+    keep_unknown: bool,
+    options: &ReadOptions,
+    checker: &mut Checker,
+) -> Result<Option<RawHeader>> {
     // The file is at least 8 bytes long.
     let Some(&length_bytes) = bytes.first_chunk::<8>() else {
         return Err(checker.violation(&rules::ST_LENGTH_PREFIX, format!("the file is only {file_len} bytes long")));
@@ -103,23 +211,13 @@ pub fn read_buffer(buffer: Arc<Buffer>, path: &Path, options: &ReadOptions) -> R
         format!("the header length {header_len} is not a multiple of 8 (a file from an old writer)")
     })?;
 
-    let header_bytes = &bytes[8..8 + header_len as usize];
     let buffer_start = 8 + header_len;
-    let buffer_len = file_len - buffer_start;
-    let header = parse_header_json(header_bytes, &mut checker)?;
-    let (entries, metadata) = split_header(header, &mut checker)?;
-    let tensors = place_tensors(entries, buffer_start, buffer_len, &buffer, &mut checker)?;
-
-    Ok(CanonicalFile {
-        tensors,
-        metadata,
-        provenance: Provenance {
-            format_id: FORMAT,
-            version: None,
-            source_path: path.to_path_buf(),
-            warnings: checker.into_warnings(),
-        },
-    })
+    if buffer_start > bytes.len() as u64 {
+        return Ok(None);
+    }
+    let header = parse_header_json(&bytes[8..buffer_start as usize], checker)?;
+    let (entries, metadata) = split_header(header, keep_unknown, checker)?;
+    Ok(Some(RawHeader { entries, metadata, buffer_start }))
 }
 
 /// Parses the header bytes as JSON, applying the rules about what surrounds the JSON value.
@@ -160,12 +258,12 @@ fn parse_header_json(header: &[u8], checker: &mut Checker) -> Result<Json> {
 }
 
 /// A dtype name of a header, as the reader needs it.
-#[derive(Debug, Clone, Copy)]
-struct Dtype {
-    /// The number format it names.
-    id: DTypeId,
-    /// Bits an element.
-    bits: u32,
+#[derive(Debug, Clone)]
+enum Dtype {
+    /// The number format it names, and its bits an element.
+    Known { id: DTypeId, bits: u32 },
+    /// A name that is not known (a lenient read of a header alone).
+    Unknown(String),
 }
 
 /// The dtype names whose layout in a file is not settled: `F4` (4-bit floats, two to a byte: worked out from the
@@ -187,7 +285,7 @@ struct Entry {
 }
 
 /// Splits the header object into tensor entries and `__metadata__`.
-fn split_header(header: Json, checker: &mut Checker) -> Result<(Vec<Entry>, Metadata)> {
+fn split_header(header: Json, keep_unknown: bool, checker: &mut Checker) -> Result<(Vec<Entry>, Metadata)> {
     let Json::Object(pairs) = header else {
         return Err(checker.violation(&rules::ST_HEADER_JSON, "the header is not a JSON object".into()));
     };
@@ -201,7 +299,7 @@ fn split_header(header: Json, checker: &mut Checker) -> Result<(Vec<Entry>, Meta
             metadata = parse_metadata(value, checker)?;
             continue;
         }
-        let entry = parse_entry(key, value, checker)?;
+        let entry = parse_entry(key, value, keep_unknown, checker)?;
         // The reference reader keeps the last value of a repeated tensor key. A lenient read (which got past the
         // check for duplicates above) does the same. Only a repeated name costs a pass over the entries.
         if !names.insert(entry.name.clone()) {
@@ -251,7 +349,7 @@ fn parse_metadata(value: Json, checker: &mut Checker) -> Result<Metadata> {
 }
 
 /// Reads one tensor's `{dtype, shape, data_offsets}` object.
-fn parse_entry(name: String, value: Json, checker: &mut Checker) -> Result<Entry> {
+fn parse_entry(name: String, value: Json, keep_unknown: bool, checker: &mut Checker) -> Result<Entry> {
     // The header is valid JSON *for the Header type*, so a
     // TensorInfo with missing or mistyped fields is invalid. Extra fields are ignored, as the reference
     // reader ignores them.
@@ -269,14 +367,20 @@ fn parse_entry(name: String, value: Json, checker: &mut Checker) -> Result<Entry
     };
     // The dtype is one of the format's names. An unknown one is reported as unsupported rather than as corruption:
     // newer writers add types.
-    let Some(id) = DTypeId::from_safetensors(dtype_name) else {
-        return Err(checker.unsupported(format!(
-            "tensor {name:?} has dtype {dtype_name:?}, which is not a dtype name this reader knows ({})",
-            rules::ST_DTYPE.id
-        )));
+    let dtype = match DTypeId::from_safetensors(dtype_name) {
+        // Every dtype of the format is a whole number of bits an element.
+        Some(id) => Dtype::Known { id, bits: id.info().bits as u32 },
+        None => {
+            let problem =
+                format!("tensor {name:?} has dtype {dtype_name:?}, which is not a dtype name this reader knows");
+            // Its data cannot be read, but a header alone can still say that the tensor is there.
+            if !(keep_unknown && checker.policy() == ReadPolicy::Lenient) {
+                return Err(checker.unsupported(format!("{problem} ({})", rules::ST_DTYPE.id)));
+            }
+            // `read_start` tells the caller, once a dtype.
+            Dtype::Unknown(dtype_name.clone())
+        }
     };
-    // Every dtype of the format is a whole number of bits an element.
-    let dtype = Dtype { id, bits: id.info().bits as u32 };
     // A dtype whose layout in a file is not settled is read, and the caller told.
     if let Some((_, how)) = UNSETTLED_DTYPES.iter().find(|(unsettled, _)| unsettled == dtype_name) {
         checker.warn(Some(&rules::ST_DTYPE), format!("tensor {name:?}: the bit layout of {dtype_name} is {how}"));
@@ -299,60 +403,43 @@ fn parse_entry(name: String, value: Json, checker: &mut Checker) -> Result<Entry
     Ok(Entry { name, dtype, shape, begin, end })
 }
 
-/// Checks every tensor's byte range against the buffer and builds the canonical tensors.
-fn place_tensors(
-    entries: Vec<Entry>,
-    buffer_start: u64,
-    buffer_len: u64,
-    buffer: &Arc<Buffer>,
-    checker: &mut Checker,
-) -> Result<Vec<CanonicalTensor>> {
-    let mut tensors = Vec::with_capacity(entries.len());
+/// Checks every tensor's byte range, against a buffer of `buffer_len` bytes where that is known, and gives them back.
+fn place_tensors(entries: Vec<Entry>, buffer_len: Option<u64>, checker: &mut Checker) -> Result<Vec<Entry>> {
     for entry in &entries {
         let name = &entry.name;
         // 0 <= begin <= end.
         checker.require(&rules::ST_RANGE_ORDERED, entry.begin <= entry.end, || {
             format!("tensor {name:?} has data_offsets [{}, {}]", entry.begin, entry.end)
         })?;
-        // Sizes are computed without overflow.
-        let bits = entry
-            .shape
-            .iter()
-            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-            .and_then(|n| n.checked_mul(entry.dtype.bits.into()));
-        checker.require(&rules::ST_SIZE_FITS, bits.is_some(), || format!("the size of tensor {name:?} overflows"))?;
-        let bits = bits.expect("checked just above");
-        // The tensor is a whole number of bytes.
-        checker.require(&rules::ST_WHOLE_BYTES, bits % 8 == 0, || {
-            format!(
-                "tensor {name:?} is {bits} bits ({} {}-bit elements), not whole bytes",
-                bits / u64::from(entry.dtype.bits),
-                entry.dtype.bits
-            )
-        })?;
-        // The byte range is exactly the tensor's size.
-        checker.require(&rules::ST_SIZE_MATCHES, entry.end - entry.begin == bits / 8, || {
-            format!("tensor {name:?} needs {} bytes but data_offsets cover {}", bits / 8, entry.end - entry.begin)
-        })?;
+        if let Dtype::Known { bits: each, .. } = entry.dtype {
+            // Sizes are computed without overflow.
+            let elements = entry.shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
+            let bits = elements.and_then(|n| n.checked_mul(each.into()));
+            checker
+                .require(&rules::ST_SIZE_FITS, bits.is_some(), || format!("the size of tensor {name:?} overflows"))?;
+            let bits = bits.expect("checked just above");
+            // The tensor is a whole number of bytes.
+            checker.require(&rules::ST_WHOLE_BYTES, bits % 8 == 0, || {
+                format!(
+                    "tensor {name:?} is {bits} bits ({} {each}-bit elements), not whole bytes",
+                    bits / u64::from(each)
+                )
+            })?;
+            // The byte range is exactly the tensor's size.
+            checker.require(&rules::ST_SIZE_MATCHES, entry.end - entry.begin == bits / 8, || {
+                format!("tensor {name:?} needs {} bytes but data_offsets cover {}", bits / 8, entry.end - entry.begin)
+            })?;
+            if each < 8 {
+                checker.warn(None, format!("tensor {name:?} uses packed {each}-bit elements"));
+            }
+        }
         // The ranges lie in the byte buffer. (The rest of the rule, covering it without holes or overlaps, is
         // checked below.) Nothing outside the buffer can be read, so this holds under either policy.
-        checker.require(&rules::ST_DATA_TILES, entry.end <= buffer_len, || {
-            format!("tensor {name:?} ends at byte {} of a {buffer_len}-byte buffer", entry.end)
-        })?;
-        if entry.dtype.bits < 8 {
-            checker.warn(None, format!("tensor {name:?} uses packed {}-bit elements", entry.dtype.bits));
+        if let Some(buffer_len) = buffer_len {
+            checker.require(&rules::ST_DATA_TILES, entry.end <= buffer_len, || {
+                format!("tensor {name:?} ends at byte {} of a {buffer_len}-byte buffer", entry.end)
+            })?;
         }
-        tensors.push(CanonicalTensor {
-            name: name.clone(),
-            dtype: entry.dtype.id,
-            shape: entry.shape.clone(),
-            data: TensorData::new(
-                Arc::clone(buffer),
-                (buffer_start + entry.begin) as usize,
-                (entry.end - entry.begin) as usize,
-            )?,
-            attrs: Metadata::new(),
-        });
     }
 
     // Sorted by begin, the ranges cover [0, buffer_len) exactly: no holes and no overlaps. (That also rules out
@@ -372,10 +459,12 @@ fn place_tensors(
         position = position.max(end);
     }
     // No bytes after the last tensor.
-    checker.check(&rules::ST_NO_TRAILING_BYTES, position == buffer_len, || {
-        format!("the file has {} bytes after the last tensor", buffer_len.saturating_sub(position))
-    })?;
-    Ok(tensors)
+    if let Some(buffer_len) = buffer_len {
+        checker.check(&rules::ST_NO_TRAILING_BYTES, position == buffer_len, || {
+            format!("the file has {} bytes after the last tensor", buffer_len.saturating_sub(position))
+        })?;
+    }
+    Ok(entries)
 }
 
 /// A JSON value that keeps object keys in order, duplicates included.

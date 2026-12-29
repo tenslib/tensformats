@@ -37,6 +37,7 @@ for warning in &file.provenance.warnings {
 `read_file` looks inside the file to see what it is, and takes no notice of the name. For the rest:
 
 - `gguf::join_parts` puts a split model back together
+- `header::read_start` tells you what a file holds from just its first bytes, so you can look before you download
 - `hf_dir::HfDirectory` opens a Hugging Face model folder
 - `sentencepiece::read` reads a vocabulary
 

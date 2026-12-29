@@ -1,6 +1,6 @@
 [package]
 name = "tensformats"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Model files (GGUF, safetensors, Hugging Face directories, SentencePiece models) read into one description, checked against their formats' rules as they are read."
@@ -31,7 +31,7 @@ tensmath = { version = "0.2.0" }
 # The GPU arithmetic's error type, for its conversion into this library's error: only with the feature `cuda`.
 tensmath-cuda = { version = "0.3.1", optional = true }
 # The Apple GPU arithmetic's error type, for its conversion: only with the feature `metal`.
-tensmath-metal = { version = "0.2.0", optional = true }
+tensmath-metal = { version = "0.2.1", optional = true }
 # JSON: safetensors headers, Hugging Face config.json and its siblings.
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: every number is parsed to the nearest f64, as Python's json module does. preserve_order: a JSON

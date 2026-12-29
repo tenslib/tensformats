@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1
+
+- `header`: a GGUF or safetensors file's header alone, from its first bytes: the metadata, and each tensor's name, format, shape, place and
+  size, before the data is there. `header::read_start` takes the bytes there are and says how many more it needs where they end inside
+  the header (`HeaderStart::NeedsMore`); `header::read_file` reads a file on disk, cut off or not. `FileHeader::file_len` is how long the
+  whole file has to be. In a lenient read a tensor in a format this library does not know is kept, as `TensorFormat::Unknown` with its
+  name and type code and one warning a format, where the whole file's reader refuses the file.
+- `gguf::join_parts_counted`: `join_parts`, and how many tensors each part of a split model holds.
+
 ## 0.4.0
 
 - Built on tensmem 0.12.0, tensmath 0.2.0, tensmath-cuda 0.3.0 and tensmath-metal 0.2.0 (was 0.11.3, 0.1.4, 0.2.9 and

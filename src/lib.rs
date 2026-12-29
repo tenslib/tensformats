@@ -32,6 +32,7 @@
 //! | [`rules`] | the formats' rules, as they are checked |
 //! | [`gguf`] | `.gguf` files (GGUF) |
 //! | [`gguf_write`] | writing a `.gguf` file, its tensors handed over in any order |
+//! | [`header`] | a file's header alone, from its first bytes: what it holds, before the data is there |
 //! | [`safetensors`] | `.safetensors` files (Hugging Face) |
 //! | [`hf_dir`] | a Hugging Face model directory: config files and (possibly sharded) safetensors |
 //! | [`sentencepiece`] | a SentencePiece `tokenizer.model` (a vocabulary, not tensors) |
@@ -42,6 +43,7 @@ pub mod canonical;
 pub mod error;
 pub mod gguf;
 pub mod gguf_write;
+pub mod header;
 pub mod hf_dir;
 pub mod policy;
 pub mod rules;
